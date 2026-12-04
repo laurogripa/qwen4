@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bouncing balls in a spinning heptagon</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0f172a; }
+  body { display: flex; }
+  .stage { flex: 1 1 auto; min-width: 0; }
+  canvas { width: 100%; height: 100vh; display: block; }
+  .panel { flex: 0 0 300px; box-sizing: border-box; padding: 24px 20px; display: flex; flex-direction: column; gap: 16px; background: #111827; border-left: 1px solid #1f2937; overflow-y: auto; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px 16px; }
+  .card h2 { margin: 0 0 10px; font: 600 13px/1 ui-sans-serif, system-ui, sans-serif; letter-spacing: .08em; text-transform: uppercase; color: #94a3b8; }
+  .card table { width: 100%; border-collapse: collapse; font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .card th { text-align: left; font-weight: 500; color: #cbd5e1; padding: 4px 0; }
+  .card td { text-align: right; color: #64748b; padding: 4px 0; }
+  .card tr + tr th, .card tr + tr td { border-top: 1px solid #334155; }
+  @media (max-width: 720px) {
+    body { flex-direction: column; }
+    .panel { flex: none; border-left: 0; border-top: 1px solid #1f2937; }
+    canvas { height: 60vh; }
+  }
+</style>
+</head>
+<body>
+<main class="stage"><canvas id="scene" role="img" aria-label="Twenty numbered balls bouncing inside a spinning heptagon"></canvas></main>
+
+<aside class="panel">
+  <section class="card">
+    <h2>Run specs</h2>
+    <table>
+      <tbody>
+      <tr><th>Model</th><td>Qwen4 35B-A3B · UD-IQ4_XS</td></tr>
+      <tr><th>Config</th><td><a href="https://github.com/ggml-org/llama.cpp/commit/a4e5552" target="_blank" rel="noopener">llama.cpp</a> a4e5552 · MTP draft</td></tr>
+      <tr><th>Effort</th><td>high</td></tr>
+      <tr><th>GPU</th><td>NVIDIA GeForce RTX 3090<br>24,576 MiB · driver 580.196.07</td></tr>
+      <tr><th>VRAM</th><td>22.2 GiB used (92%)</td></tr>
+      <tr><th>CPU</th><td>Intel Core Ultra 9 185H<br>16 cores · 5.1 GHz max</td></tr>
+      <tr><th>Motherboard</th><td>AZW GTi14</td></tr>
+      <tr><th>OS</th><td>Ubuntu 24.04.4 LTS (noble)</td></tr>
+      <tr><th>RAM</th><td>47.5 GiB used of 93.8 GiB</td></tr>
+      </tbody>
+    </table>
+  </section>
+  <section class="card">
+    <h2>Output</h2>
+    <table>
+      <tbody>
+      <tr><th>Turns</th><td>20</td></tr>
+      <tr><th>Model time</th><td>107.7 s (1.8 min)</td></tr>
+      <tr><th>Output tokens</th><td>13,654</td></tr>
+      <tr><th>Model-only rate</th><td>126.8 tok/s</td></tr>
+      </tbody>
+    </table>
+  </section>
+</aside>
+
+<script>
+'use strict';
+
+// ---------------------------------------------------------------------------
+// World: fixed virtual units, rendered scaled to the canvas.
+// Heptagon circumradius R; every ball is dropped from its center.
+// ---------------------------------------------------------------------------
+const R = 300;                       // heptagon circumradius (virtual units)
+const N_SIDES = 7;
+const SPIN_RATE = (2 * Math.PI) / 5; // 360 deg per 5 s
+const G = 900;                       // gravity
+
+const N_BALLS = 20;
+const BALL_R = 17;                   // 20 balls fit easily inside R = 300
+const MASS = 1;
+const INV_I = 1 / (0.4 * MASS * BALL_R * BALL_R); // solid sphere I = 2/5 m r^2
+
+// Material: coefficient of restitution e. A drop from the center falls at most
+// ~R, so the rebound height is e^2 * h <= e^2 * R = 0.36 R <= R (cap kept) and
+// well above the ball radius for any real fall. e < 1 keeps the pile calm.
+const E_WALL = 0.6;
+const E_BALL = 0.5;
+const MU_WALL = 0.3;   // sliding friction, ball vs wall
+const MU_BALL = 0.2;   // sliding friction, ball vs ball
+const AIR_DRAG = 0.02; // linear drag per second
+const SPIN_DRAG = 0.15; // angular drag per second
+
+const COLORS = [
+  '#f8b862', '#f6ad49', '#f39800', '#f08300', '#ec6d51',
+  '#ee7948', '#ed6d3d', '#ec6800', '#ec6800', '#ee7800',
+  '#eb6238', '#ea5506', '#ea5506', '#eb6101', '#e49e61',
+  '#e45e32', '#e17b34', '#dd7a56', '#db8449', '#d66a35',
+];
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+let angle = 0; // heptagon rotation
+
+const balls = [];
+for (let i = 0; i < N_BALLS; i++) {
+  // All drop from the center; jitter only breaks the symmetry so the pile
+  // can unfold instead of locking on coincident positions.
+  const a = Math.random() * 2 * Math.PI;
+  const d = Math.random() * BALL_R * 0.4;
+  balls.push({
+    x: Math.cos(a) * d,
+    y: Math.sin(a) * d,
+    vx: (Math.random() - 0.5) * 60,
+    vy: 0,
+    rot: Math.random() * 2 * Math.PI, // drawn spin angle (the number shows it)
+    omega: (Math.random() - 0.5) * 6,
+    color: COLORS[i],
+    num: i + 1,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Physics
+// ---------------------------------------------------------------------------
+function vertices() {
+  const vs = [];
+  for (let i = 0; i < N_SIDES; i++) {
+    const a = angle + (i * 2 * Math.PI) / N_SIDES;
+    vs.push({ x: R * Math.cos(a), y: R * Math.sin(a) });
+  }
+  return vs;
+}
+
+// Cap a separation speed so the resulting bounce height stays <= R.
+function capBounce(b, nx, ny) {
+  const vn = b.vx * nx + b.vy * ny;
+  const hMax = vn * vn / (2 * G);
+  if (hMax > R) {
+    const s = Math.sqrt(2 * G * R) / Math.abs(vn);
+    b.vx -= vn * nx * (1 - s);
+    b.vy -= vn * ny * (1 - s);
+  }
+}
+
+// Impulse between ball b and an immovable surface point moving at (svx, svy).
+// n points from surface into the ball; t = perp(n).
+function resolveSurface(b, nx, ny, svx, svy, mu) {
+  const tx = -ny, ty = nx;
+  const rvx = b.vx - svx, rvy = b.vy - svy;
+  const vn = rvx * nx + rvy * ny;
+  if (vn >= 0) return;
+
+  const jn = -(1 + E_WALL) * vn * MASS;
+  b.vx += (jn / MASS) * nx;
+  b.vy += (jn / MASS) * ny;
+  capBounce(b, nx, ny);
+
+  // Slip of the ball's contact point (offset -r*n from center) vs the surface.
+  const slip = rvx * tx + rvy * ty - b.omega * BALL_R;
+  const jt = Math.max(-mu * jn, Math.min(mu * jn, -slip * (2 / 7) * MASS));
+  b.vx += (jt / MASS) * tx;
+  b.vy += (jt / MASS) * ty;
+  b.omega += (-BALL_R * jt) * INV_I;
+}
+
+function collideWalls() {
+  const vs = vertices();
+  for (const b of balls) {
+    for (let i = 0; i < N_SIDES; i++) {
+      const a = vs[i];
+      const c = vs[(i + 1) % N_SIDES];
+      // Closest point on segment [a, c] to the ball center.
+      const ex = c.x - a.x, ey = c.y - a.y;
+      let t = ((b.x - a.x) * ex + (b.y - a.y) * ey) / (ex * ex + ey * ey);
+      t = Math.max(0, Math.min(1, t));
+      const qx = a.x + ex * t, qy = a.y + ey * t;
+      let dx = b.x - qx, dy = b.y - qy;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= BALL_R || dist === 0) continue;
+
+      const nx = dx / dist, ny = dy / dist;
+      b.x += nx * (BALL_R - dist); // de-penetrate
+      b.y += ny * (BALL_R - dist);
+
+      // Wall point velocity from the rotation: v = omega x r.
+      resolveSurface(b, nx, ny, -SPIN_RATE * qy, SPIN_RATE * qx, MU_WALL);
+    }
+  }
+}
+
+function collideBalls() {
+  for (let i = 0; i < balls.length; i++) {
+    for (let j = i + 1; j < balls.length; j++) {
+      const A = balls[i], B = balls[j];
+      const dx = B.x - A.x, dy = B.y - A.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= 2 * BALL_R || dist === 0) continue;
+
+      const nx = dx / dist, ny = dy / dist;
+      const tx = -ny, ty = nx;
+      const overlap = 2 * BALL_R - dist;
+      A.x -= nx * overlap / 2; A.y -= ny * overlap / 2;
+      B.x += nx * overlap / 2; B.y += ny * overlap / 2;
+
+      const rvx = B.vx - A.vx, rvy = B.vy - A.vy;
+      const vn = rvx * nx + rvy * ny;
+      if (vn < 0) {
+        const jn = -(1 + E_BALL) * vn / (1 / MASS + 1 / MASS);
+        A.vx -= (jn / MASS) * nx; A.vy -= (jn / MASS) * ny;
+        B.vx += (jn / MASS) * nx; B.vy += (jn / MASS) * ny;
+        capBounce(A, -nx, -ny);
+        capBounce(B, nx, ny);
+
+        // Slip of contact surfaces: (B spin arm -r*n, A spin arm +r*n).
+        const slip = rvx * tx + rvy * ty - BALL_R * (A.omega + B.omega);
+        const jt = Math.max(-MU_BALL * jn, Math.min(MU_BALL * jn, -slip * MASS / 7));
+        A.vx -= (jt / MASS) * tx; A.vy -= (jt / MASS) * ty;
+        B.vx += (jt / MASS) * tx; B.vy += (jt / MASS) * ty;
+        A.omega += (-BALL_R * jt) * INV_I;
+        B.omega += (-BALL_R * jt) * INV_I;
+      }
+    }
+  }
+}
+
+function step(dt) {
+  angle += SPIN_RATE * dt;
+
+  const drag = Math.max(0, 1 - AIR_DRAG * dt);
+  const spinDrag = Math.max(0, 1 - SPIN_DRAG * dt);
+  for (const b of balls) {
+    b.vy += G * dt;
+    b.vx *= drag;
+    b.vy *= drag;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.rot += b.omega * dt;
+    b.omega *= spinDrag;
+  }
+
+  collideWalls();
+  collideBalls();
+  collideWalls(); // second pass: corner contacts after pair separation
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('scene');
+const ctx = canvas.getContext('2d');
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+}
+window.addEventListener('resize', resize);
+resize();
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.width / dpr, h = canvas.height / dpr;
+  const scale = Math.min(w, h) / (2.15 * R);
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.translate(w / 2, h / 2);
+  ctx.scale(scale, scale);
+
+  // Heptagon.
+  const vs = vertices();
+  ctx.beginPath();
+  ctx.moveTo(vs[0].x, vs[0].y);
+  for (let i = 1; i < N_SIDES; i++) ctx.lineTo(vs[i].x, vs[i].y);
+  ctx.closePath();
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 4 / scale * 2;
+  ctx.stroke();
+
+  // Balls with their number, rotated by the ball's own angle.
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const b of balls) {
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    ctx.beginPath();
+    ctx.arc(0, 0, BALL_R, 0, 2 * Math.PI);
+    ctx.fillStyle = b.color;
+    ctx.fill();
+    ctx.rotate(b.rot);
+    ctx.fillStyle = '#1e293b';
+    ctx.font = `600 ${BALL_R}px ui-sans-serif, system-ui, sans-serif`;
+    ctx.fillText(String(b.num), 0, 1);
+    ctx.restore();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Main loop: fixed physics timestep, decoupled from frame rate.
+// ---------------------------------------------------------------------------
+const DT = 1 / 240;
+let last = performance.now();
+let acc = 0;
+
+function frame(now) {
+  acc += Math.min((now - last) / 1000, 0.05);
+  last = now;
+  while (acc >= DT) {
+    step(DT);
+    acc -= DT;
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voxel pagoda garden diorama</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0f172a; }
+  body { display: flex; }
+  .stage { flex: 1 1 auto; min-width: 0; position: relative; }
+  canvas { width: 100%; height: 100vh; display: block; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+  .hint { position: absolute; left: 14px; bottom: 12px; font: 12px/1.4 ui-sans-serif, system-ui, sans-serif; color: #94a3b8; background: #111827cc; padding: 6px 10px; border-radius: 8px; pointer-events: none; }
+  .panel { flex: 0 0 300px; box-sizing: border-box; padding: 24px 20px; display: flex; flex-direction: column; gap: 16px; background: #111827; border-left: 1px solid #1f2937; overflow-y: auto; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px 16px; }
+  .card h2 { margin: 0 0 10px; font: 600 13px/1 ui-sans-serif, system-ui, sans-serif; letter-spacing: .08em; text-transform: uppercase; color: #94a3b8; }
+  .card table { width: 100%; border-collapse: collapse; font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .card th { text-align: left; font-weight: 500; color: #cbd5e1; padding: 4px 0; }
+  .card td { text-align: right; color: #64748b; padding: 4px 0; }
+  .card tr + tr th, .card tr + tr td { border-top: 1px solid #334155; }
+  @media (max-width: 720px) {
+    body { flex-direction: column; }
+    .panel { flex: none; border-left: 0; border-top: 1px solid #1f2937; }
+    canvas { height: 60vh; }
+  }
+</style>
+</head>
+<body>
+<main class="stage">
+<canvas id="scene" role="img" aria-label="Animated voxel diorama of a three-tier pagoda in a garden with cherry blossom trees, a pond, and falling petals"></canvas>
+<div class="hint">drag to orbit &middot; auto-orbit resumes</div>
+</main>
+
+<aside class="panel">
+  <section class="card">
+    <h2>Run specs</h2>
+    <table>
+      <tbody>
+      <tr><th>Model</th><td>Qwen4 35B-A3B · UD-IQ4_XS</td></tr>
+      <tr><th>Config</th><td><a href="https://github.com/ggml-org/llama.cpp/commit/a4e5552" target="_blank" rel="noopener">llama.cpp</a> a4e5552 · MTP draft</td></tr>
+      <tr><th>Effort</th><td>high</td></tr>
+      <tr><th>GPU</th><td>NVIDIA GeForce RTX 3090<br>24,576 MiB · driver 580.196.07</td></tr>
+      <tr><th>VRAM</th><td>22.2 GiB used (92%)</td></tr>
+      <tr><th>CPU</th><td>Intel Core Ultra 9 185H<br>16 cores · 5.1 GHz max</td></tr>
+      <tr><th>Motherboard</th><td>AZW GTi14</td></tr>
+      <tr><th>OS</th><td>Ubuntu 24.04.4 LTS (noble)</td></tr>
+      <tr><th>RAM</th><td>47.5 GiB used of 93.8 GiB</td></tr>
+      </tbody>
+    </table>
+  </section>
+  <section class="card">
+    <h2>Output</h2>
+    <table>
+      <tbody>
+      <tr><th>Turns</th><td>53</td></tr>
+      <tr><th>Model time</th><td>153.7 s (2.6 min)</td></tr>
+      <tr><th>Output tokens</th><td>20,125</td></tr>
+      <tr><th>Model-only rate</th><td>130.9 tok/s</td></tr>
+      </tbody>
+    </table>
+  </section>
+</aside>
+
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------------------------------------------------------------- renderer
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fd2f0);
+scene.fog = new THREE.Fog(0x9fd2f0, 140, 320);
+
+const camera = new THREE.PerspectiveCamera(45, 2, 0.1, 600);
+
+// light: warm sun + soft sky fill
+const sun = new THREE.DirectionalLight(0xfff1d6, 2.4);
+sun.position.set(60, 90, 40);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+const sc = 90;
+sun.shadow.camera.left = -sc; sun.shadow.camera.right = sc;
+sun.shadow.camera.top = sc; sun.shadow.camera.bottom = -sc;
+sun.shadow.camera.far = 300;
+scene.add(sun);
+scene.add(new THREE.HemisphereLight(0xbfe3ff, 0x5a7a4a, 0.9));
+
+// ------------------------------------------------------- voxel batch system
+// One InstancedMesh per material family so thousands of voxels stay cheap.
+const VOX = 1;
+const buckets = new Map(); // key -> { mat, list: [{x,y,z,c}] }
+function bucket(name, opts = {}) {
+  if (!buckets.has(name)) {
+    const mat = opts.phong
+      ? new THREE.MeshPhongMaterial({ shininess: opts.shininess ?? 30, specular: 0x223344 })
+      : new THREE.MeshLambertMaterial();
+    buckets.set(name, { mat, list: [], transparent: !!opts.transparent, opacity: opts.opacity ?? 1 });
+  }
+  return buckets.get(name);
+}
+const tmpColor = new THREE.Color();
+function vox(bucketName, x, y, z, hex) {
+  bucket(bucketName).list.push({ x, y, z, c: hex });
+}
+// shaded variant: slight per-voxel hue jitter for organic surfaces
+function voxJ(bucketName, x, y, z, hex, amt = 0.05) {
+  tmpColor.setHex(hex);
+  const j = 1 + (Math.random() * 2 - 1) * amt;
+  tmpColor.multiplyScalar(j);
+  bucket(bucketName).list.push({ x, y, z, c: tmpColor.getHex() });
+}
+function finalize() {
+  const geo = new THREE.BoxGeometry(VOX, VOX, VOX);
+  const m = new THREE.Matrix4();
+  for (const { mat, list, transparent, opacity } of buckets.values()) {
+    const mm = transparent ? mat.clone() : mat;
+    if (transparent) { mm.transparent = true; mm.opacity = opacity; mm.depthWrite = false; }
+    const mesh = new THREE.InstancedMesh(geo, mm, list.length);
+    const col = new THREE.Color();
+    list.forEach((v, i) => {
+      m.makeTranslation(v.x, v.y, v.z);
+      mesh.setMatrixAt(i, m);
+      mesh.setColorAt(i, col.setHex(v.c));
+    });
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    scene.add(mesh);
+  }
+}
+
+// deterministic rng for layout
+let seed = 1234567;
+function rnd() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+const R = (a, b) => a + rnd() * (b - a);
+
+// ------------------------------------------------------------------ palette
+const P = {
+  grass: 0x69b04f, grassDark: 0x55934a, moss: 0x7fae5c,
+  dirt: 0x8a6a48, stone: 0x9aa1a8, stoneDark: 0x6f767d, stoneLight: 0xc2c7cc,
+  path: 0xd8c9a3, water: 0x3fa9d9, waterDeep: 0x2c7fb8,
+  trunk: 0x6b4a2f, trunkDark: 0x573b25,
+  blossomA: 0xf7b7d2, blossomB: 0xf48fb1, blossomC: 0xfad1e0, blossomCore: 0xe56a96,
+  leaf: 0x4e8f3e, leafLight: 0x6aab4f, pine: 0x2f6e46, pineDark: 0x25583a,
+  red: 0xb03a2e, redLight: 0xc94f3d, gold: 0xe8b64c, goldBright: 0xffd76a,
+  wall: 0xf2e8d5, wallShade: 0xdccfb4, wood: 0x8c5a33, woodDark: 0x6e4526,
+  roofTile: 0x3d6b8f, roofTileDark: 0x2f536f, roofEdge: 0xe8b64c,
+  rock: 0x8d8f94, lantern: 0xb9bec4,
+  lampGlow: 0xffe9a8,
+};
+
+// ------------------------------------------------------------- base island
+// Round floating-island base of dirt over grass, with rocky underside.
+const BASE_R = 56;
+function groundHeight(x, z) { // gentle terrain
+  const d = Math.hypot(x, z) / BASE_R;
+  return Math.sin(x * 0.09) * Math.cos(z * 0.11) * 1.2 * (1 - d * d) + (d > 0.82 ? (d - 0.82) * 6 : 0);
+}
+for (let x = -BASE_R; x <= BASE_R; x++) {
+  for (let z = -BASE_R; z <= BASE_R; z++) {
+    const d = Math.hypot(x, z);
+    if (d > BASE_R) continue;
+    const gy = Math.round(groundHeight(x, z));
+    // grass cap
+    const edge = d > BASE_R - 2;
+    voxJ('grass', x, gy, z, edge ? P.grassDark : (rnd() < 0.08 ? P.moss : P.grass), 0.07);
+    // dirt body tapering below
+    for (let y = gy - 1; y >= -6; y--) {
+      const shrink = (-(y) / 6) * 6; // cone inward with depth
+      if (Math.hypot(x, z) > BASE_R - 1 - shrink) continue;
+      voxJ('dirt', x, y, z, y === gy - 1 ? P.dirt : 0x7a5c3e, 0.06);
+    }
+    // occasional rock outcrop on surface
+    if (!edge && rnd() < 0.004) voxJ('rock', x, gy + 1, z, P.rock, 0.08);
+  }
+}
+
+// ------------------------------------------------------------------ the pond
+// Carve a pond into NE area; water voxels slightly below rim.
+const POND = { x: 26, z: 20, r: 12 };
+const waterCells = [];
+for (let x = -BASE_R; x <= BASE_R; x++) {
+  for (let z = -BASE_R; z <= BASE_R; z++) {
+    const d = Math.hypot(x - POND.x, z - POND.z);
+    if (d > POND.r) continue;
+    const depth = Math.round((1 - d / POND.r) * 2); // bowl
+    const gy = Math.round(groundHeight(x, z));
+    // replace grass with stone rim / basin
+    if (d > POND.r - 1.5) voxJ('stone', x, gy, z, P.stoneLight, 0.05);
+    else {
+      voxJ('stoneDark', x, gy - 1 - depth, z, P.stoneDark, 0.05);
+      waterCells.push([x, gy, z]);
+      voxJ('water', x, gy, z, d < POND.r * 0.5 ? P.waterDeep : P.water, 0.03);
+    }
+  }
+}
+// lily pads
+for (let i = 0; i < 9; i++) {
+  const a = R(0, Math.PI * 2), rr = R(2, POND.r - 3);
+  const lx = Math.round(POND.x + Math.cos(a) * rr), lz = Math.round(POND.z + Math.sin(a) * rr);
+  const gy = Math.round(groundHeight(lx, lz)) + 1;
+  vox('leaf', lx, gy, lz, 0x3f8f3a);
+  if (rnd() < 0.5) vox('blossomB', lx, gy + 1, lz, P.blossomB); // lotus flower
+}
+
+// stone path from island edge to pagoda steps
+for (let t = 0; t <= 1; t += 0.02) {
+  const px = Math.round(-40 + t * 34 + Math.sin(t * 9) * 3);
+  const pz = Math.round(38 - t * 32);
+  const gy = Math.round(groundHeight(px, pz)) + 1;
+  if (Math.hypot(px - POND.x, pz - POND.z) > POND.r - 2) voxJ('path', px, gy, pz, P.path, 0.05);
+}
+
+// ------------------------------------------------------------------- pagoda
+// Three tiers, upturned eaves, gold spire. Centered near origin.
+const PAG = { x: 0, z: 0 };
+function disc(cx, cz, r) {
+  const out = [];
+  const ri = Math.ceil(r);
+  for (let x = -ri; x <= ri; x++) for (let z = -ri; z <= ri; z++)
+    if (x * x + z * z <= r * r) out.push([cx + x, cz + z]);
+  return out;
+}
+
+// stone foundation: stacked shrinking platforms
+let fy = 0;
+const FOUND = [[17, 2], [15, 1], [13.5, 1]];
+for (const [r, h] of FOUND) {
+  for (let i = 0; i < h; i++)
+    for (const [x, z] of disc(PAG.x, PAG.z, r - i * 0)) // slight taper per layer
+      voxJ('stoneLight', x, fy + i, z, rnd() < 0.1 ? P.stone : P.stoneLight, 0.04);
+  fy += h;
+}
+const TOP_Y = fy; // where tier 1 starts
+
+// tier builder: walls with door/window openings, wooden pillars, roof
+function tier(cx, cz, baseY, halfW, wallH, roofR, roofH, opts = {}) {
+  // floor slab
+  for (let x = -halfW; x <= halfW; x++) for (let z = -halfW; z <= halfW; z++)
+    voxJ('woodDark', cx + x, baseY, z, P.woodDark, 0.04);
+  // walls
+  const isDoorTier = opts.door;
+  for (let y = 1; y <= wallH; y++) {
+    for (let x = -halfW; x <= halfW; x++) for (let z = -halfW; z <= halfW; z++) {
+      const onWall = Math.abs(Math.abs(x) - halfW) === 0 || Math.abs(Math.abs(z) - halfW) === 0;
+      if (!onWall) continue;
+      const wx = cx + x, wz = cz + z;
+      // door opening facing +z on ground tier
+      if (isDoorTier && Math.abs(x) <= 1 && z === halfW && y <= 3) continue;
+      // corner pillars in red
+      const corner = Math.abs(Math.abs(x) - halfW) === 0 && Math.abs(Math.abs(z) - halfW) === 0;
+      if (corner) { voxJ('red', wx, baseY + y, wz, y % 2 ? P.red : P.redLight, 0.03); continue; }
+      // lattice windows on +z and -z faces mid-tier
+      const window = (Math.abs(x) === 2 || Math.abs(x) === halfW - 2) && y === Math.ceil(wallH / 2) && (Math.abs(z) === halfW);
+      voxJ(window ? 'gold' : 'wall', wx, baseY + y, wz, window ? P.gold : (y === 1 ? P.wallShade : P.wall), 0.03);
+    }
+  }
+  // roof: layered shrinking square with upturned corners, tile bands
+  let ry = baseY + wallH + 1;
+  let r = roofR;
+  const layers = roofH;
+  for (let i = 0; i < layers; i++) {
+    const shade = i % 2 === 0;
+    for (let x = -r; x <= r; x++) for (let z = -r; z <= r; z++) {
+      const edge = Math.abs(x) === Math.round(r) || Math.abs(z) === Math.round(r);
+      if (!edge && Math.hypot(x, z) < r - 1.2) continue; // hollow underside ring look on lower layers
+      const wx = cx + x, wz = cz + z;
+      // upturned corner eaves: raise corner voxels extra
+      const isCorner = Math.abs(x) === Math.round(r) && Math.abs(z) === Math.round(r);
+      const yExtra = isCorner ? 1 : 0;
+      voxJ(shade ? 'roofEdge' : 'roofTile', wx, ry + yExtra, wz,
+        isCorner ? P.roofEdge : (shade ? P.roofTileDark : P.roofTile), 0.04);
+      // gold tip on corner
+      if (isCorner && i === layers - 1) vox('goldBright', wx, ry + yExtra + 1, wz, P.goldBright);
+    }
+    r -= 1; ry += 1;
+    if (r < 0) break;
+  }
+  return ry;
+}
+
+// tier 1
+let y = tier(PAG.x, PAG.z, TOP_Y, 8, 5, 11, 4, { door: true });
+// balcony ring around tier1
+for (const [x, z] of disc(PAG.x, PAG.z, 9.5)) {
+  const edge = Math.hypot(x - PAG.x, z - PAG.z) > 8.6;
+  if (!edge) continue;
+  voxJ('wood', x, TOP_Y + 1, z, P.wood, 0.04);
+  if ((x + z) % 2 === 0) vox('red', x, TOP_Y + 2, z, P.red); // railing posts
+}
+// tier 2 (smaller)
+y += 4;
+y = tier(PAG.x, PAG.z, y + 1, 6, 4, 9, 4);
+// tier 3
+y += 3;
+y = tier(PAG.x, PAG.z, y + 1, 4, 3, 7, 4);
+
+// spire: stacked gold rings + finial
+vox('gold', PAG.x, y, PAG.z, P.gold);
+vox('goldBright', PAG.x, y + 1, PAG.z, P.goldBright);
+vox('gold', PAG.x, y + 2, PAG.z, P.gold);
+vox('goldBright', PAG.x, y + 3, PAG.z, P.goldBright);
+for (const [x, z] of disc(PAG.x, PAG.z, 2)) vox('gold', x, y + 2, z, P.gold); // rain guard disc
+vox('goldBright', PAG.x, y + 4, PAG.z, P.goldBright);
+vox('gold', PAG.x, y + 5, PAG.z, P.gold);
+const SPIRE_TIP = y + 6;
+
+// red torii gate near path entrance
+function tori(cx, cz, h = 7, span = 5) {
+  for (const s of [-1, 1]) for (let i = 1; i <= h; i++) voxJ('red', cx + s * span, i, cz, P.red, 0.03);
+  for (let x = -span - 1; x <= span + 1; x++) { vox('redLight', cx + x, h + 1, cz, P.redLight); vox('redLight', cx + x, h + 2, cz, P.redLight); }
+  for (let x = -span; x <= span; x++) vox('red', cx + x, h - 2, cz, P.red);
+  vox('goldBright', cx, h - 2, cz, P.goldBright);
+}
+tori(-30, 28);
+
+// -------------------------------------------------------------- stone lanterns
+function lantern(cx, cz) {
+  const gy = Math.round(groundHeight(cx, cz));
+  vox('stoneDark', cx, gy + 1, cz, P.stoneDark);
+  vox('stone', cx, gy + 2, cz, P.stone);
+  vox('lampGlow', cx, gy + 3, cz, P.lampGlow); // glow bucket (emissive-ish)
+  vox('stone', cx, gy + 4, cz, P.stone);
+  for (const [x, z] of disc(cx, cz, 1.5)) vox('stoneDark', x, gy + 5, z, P.stoneDark);
+  vox('stoneLight', cx, gy + 6, cz, P.stoneLight);
+}
+lantern(-8, 20); lantern(10, 22); lantern(-20, 8); lantern(20, -6);
+
+// -------------------------------------------------------------------- trees
+// Collect canopy voxel lists per tree so branches can sway as a group.
+const swayingTrees = []; // { mesh-group info for animation }
+function cherryTree(cx, cz, height = 9, spread = 6) {
+  const gy = Math.round(groundHeight(cx, cz));
+  const group = [];
+  // trunk with slight lean
+  let tx = cx, tz = cz;
+  for (let i = 0; i < height; i++) {
+    voxJ('trunk', Math.round(tx), gy + 1 + i, Math.round(tz), i < 2 ? P.trunkDark : P.trunk, 0.05);
+    tx += R(-0.15, 0.15); tz += R(-0.15, 0.15);
+  }
+  // branch stubs
+  for (let b = 0; b < 3; b++) {
+    const a = R(0, Math.PI * 2), by = gy + height * R(0.5, 0.8);
+    const bx = Math.round(cx + Math.cos(a) * 2), bz = Math.round(cz + Math.sin(a) * 2);
+    voxJ('trunk', bx, Math.round(by), bz, P.trunk, 0.05);
+  }
+  // blossom canopy: clustered spheres of pink shades
+  const pal = [P.blossomA, P.blossomB, P.blossomC, P.blossomCore];
+  for (let c = 0; c < 6; c++) {
+    const a = R(0, Math.PI * 2), rr = R(0, spread * 0.6);
+    const px = cx + Math.cos(a) * rr, pz = cz + Math.sin(a) * rr;
+    const py = gy + height + R(-1, 2.5);
+    const cr = R(2.2, 3.4);
+    for (let x = -4; x <= 4; x++) for (let yy = -4; yy <= 4; yy++) for (let z = -4; z <= 4; z++) {
+      if (Math.hypot(x, yy * 1.3, z) > cr) continue;
+      if (rnd() < 0.25) continue; // airy gaps
+      const hex = pal[(rnd() * pal.length) | 0];
+      group.push([Math.round(px + x), Math.round(py + yy), Math.round(pz + z), hex]);
+    }
+  }
+  // fallen petals on ground under tree
+  for (let i = 0; i < 14; i++) {
+    const a = R(0, Math.PI * 2), rr = R(1, spread + 2);
+    const fx = Math.round(cx + Math.cos(a) * rr), fz = Math.round(cz + Math.sin(a) * rr);
+    vox('blossomC', fx, Math.round(groundHeight(fx, fz)) + 1, fz, rnd() < 0.5 ? P.blossomA : P.blossomB);
+  }
+  return { cx, cz, baseY: gy + 1, voxels: group };
+}
+function pineTree(cx, cz, height = 10) {
+  const gy = Math.round(groundHeight(cx, cz));
+  for (let i = 0; i < 3; i++) voxJ('trunkDark', cx, gy + 1 + i, cz, P.trunkDark, 0.04);
+  let r = 4;
+  for (let yy = gy + 3; yy < gy + height + 3; yy += 2) {
+    for (let x = -r; x <= r; x++) for (let z = -r; z <= r; z++) {
+      if (Math.abs(x) + Math.abs(z) > r + 1) continue;
+      if (Math.hypot(x, z) > r) continue;
+      voxJ(rnd() < 0.2 ? 'pineDark' : 'pine', cx + x, yy, cz + z, rnd() < 0.5 ? P.pine : P.pineDark, 0.08);
+    }
+    r = Math.max(1, r - 1);
+  }
+  voxJ('trunkDark', cx, gy + height + 3, cz, P.trunkDark, 0);
+}
+function leafTree(cx, cz, height = 8) {
+  const gy = Math.round(groundHeight(cx, cz));
+  for (let i = 0; i < height; i++) voxJ('trunk', cx, gy + 1 + i, cz, P.trunk, 0.05);
+  for (let x = -3; x <= 3; x++) for (let yy = -2; yy <= 3; yy++) for (let z = -3; z <= 3; z++) {
+    if (Math.hypot(x, yy, z) > 3.6 || rnd() < 0.15) continue;
+    voxJ(rnd() < 0.3 ? 'leafLight' : 'leaf', cx + x, gy + height + yy, cz + z, rnd() < 0.3 ? P.leafLight : P.leaf, 0.08);
+  }
+}
+
+// cherry blossoms: frame the path + around pond + accents
+const treeSpots = [
+  [-24, 14, 'cherry'], [-14, 30, 'cherry'], [8, 26, 'cherry'], [34, 6, 'cherry'],
+  [16, 32, 'cherry'], [-34, -6, 'cherry'], [30, -18, 'cherry'], [-6, -26, 'cherry'],
+  [40, 26, 'cherry'], [-40, 20, 'cherry'],
+  // greens for variety
+  [-16, -18, 'pine'], [24, -30, 'pine'], [-36, -22, 'pine'], [36, -34, 'pine'], [-44, 2, 'pine'], [10, -38, 'pine'],
+  [-28, 34, 'leaf'], [42, 12, 'leaf'], [-8, 40, 'leaf'], [20, 40, 'leaf'], [-42, 34, 'leaf'],
+];
+for (const [tx, tz, kind] of treeSpots) {
+  if (Math.hypot(tx - PAG.x, tz - PAG.z) < 20) continue; // keep pagoda clear
+  if (Math.hypot(tx - POND.x, tz - POND.z) < POND.r + 3) continue;
+  if (kind === 'cherry') cherryTree(tx, tz, R(8, 11), R(5, 7));
+  else if (kind === 'pine') pineTree(tx, tz, R(9, 13));
+  else leafTree(tx, tz, R(7, 9));
+}
+// a signature cherry right beside the pond
+cherryTree(14, 10, 12, 7);
+
+finalize();
+
+// glowing lantern cores re-drawn with emissive material (separate pass)
+{
+  const b = buckets.get('lampGlow');
+  if (b) {
+    const mesh = scene.children[scene.children.length - 1];
+    // swap lampGlow material to emissive
+    scene.traverse(o => {
+      if (o.isInstancedMesh && o.material === b.mat) {
+        o.material = new THREE.MeshBasicMaterial({ color: 0xffe9a8 });
+      }
+    });
+  }
+}
+
+// --------------------------------------------------------------- water shimmer
+// Rebuild water as its own instanced mesh so we can animate vertex colors.
+let waterMesh = null;
+{
+  const b = buckets.get('water');
+  const geo = new THREE.BoxGeometry(VOX, VOX * 0.6, VOX);
+  waterMesh = new THREE.InstancedMesh(geo, new THREE.MeshPhongMaterial({ shininess: 90, specular: 0x88bbff }), b.list.length);
+  const m = new THREE.Matrix4(); const col = new THREE.Color();
+  b.list.forEach((v, i) => {
+    m.makeTranslation(v.x, v.y - 0.25, v.z);
+    waterMesh.setMatrixAt(i, m);
+    waterMesh.setColorAt(i, col.setHex(v.c));
+  });
+  waterMesh.receiveShadow = true;
+  scene.remove(scene.children.find(o => o.isInstancedMesh && o.material === b.mat));
+  scene.add(waterMesh);
+}
+
+// ---------------------------------------------------------------- petal snow
+const PETALS = 420;
+const petalGeo = new THREE.BoxGeometry(0.5, 0.12, 0.5);
+const petalMat = new THREE.MeshBasicMaterial({ color: 0xf7b7d2 });
+const petals = new THREE.InstancedMesh(petalGeo, petalMat, PETALS);
+petals.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+scene.add(petals);
+const petalState = [];
+for (let i = 0; i < PETALS; i++) {
+  petalState.push({
+    x: R(-50, 50), y: R(4, 34), z: R(-50, 50),
+    vy: R(1.2, 2.6), phase: R(0, Math.PI * 2), sway: R(0.6, 1.6), spin: R(1, 3),
+  });
+}
+const petalCol = new THREE.Color();
+for (let i = 0; i < PETALS; i++) {
+  petals.setColorAt(i, petalCol.setHex([0xf7b7d2, 0xf48fb1, 0xfad1e0, 0xffffff][i % 4]));
+}
+
+// -------------------------------------------------------------------- camera
+const target = new THREE.Vector3(PAG.x, SPIRE_TIP * 0.52, PAG.z);
+let camAngle = 0.6, camPitch = 0.42;
+const CAM_DIST = 118;
+let dragging = false, lastX = 0, lastY = 0, idleTimer = 0;
+const AUTO_SPEED = 0.12; // rad/s
+
+canvas.addEventListener('pointerdown', e => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  canvas.classList.add('dragging'); canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  camAngle -= (e.clientX - lastX) * 0.005;
+  camPitch = Math.min(1.2, Math.max(0.08, camPitch + (e.clientY - lastY) * 0.004));
+  lastX = e.clientX; lastY = e.clientY; idleTimer = 0;
+});
+addEventListener('pointerup', () => { dragging = false; canvas.classList.remove('dragging'); });
+
+function placeCamera() {
+  const cp = Math.cos(camPitch), sp = Math.sin(camPitch);
+  camera.position.set(
+    target.x + CAM_DIST * cp * Math.cos(camAngle),
+    target.y + CAM_DIST * sp,
+    target.z + CAM_DIST * cp * Math.sin(camAngle)
+  );
+  camera.lookAt(target);
+}
+
+// ------------------------------------------------------------------- resize
+function resize() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== w * devicePixelRatio || canvas.height !== h * devicePixelRatio) {
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  }
+}
+new ResizeObserver(resize).observe(canvas);
+
+// --------------------------------------------------------------- main loop
+const clock = new THREE.Clock();
+const pm = new THREE.Matrix4(), pe = new THREE.Euler(), pq = new THREE.Quaternion(), ps = new THREE.Vector3(1, 1, 1), pp = new THREE.Vector3();
+const wcol = new THREE.Color();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  // auto-orbit when idle
+  if (!dragging) {
+    idleTimer += dt;
+    if (idleTimer > 1.2) camAngle += AUTO_SPEED * dt;
+  }
+  placeCamera();
+
+  // petals fall, sway, recycle
+  for (let i = 0; i < PETALS; i++) {
+    const p = petalState[i];
+    p.y -= p.vy * dt;
+    p.x += Math.sin(t * p.sway + p.phase) * dt * 1.4;
+    p.z += Math.cos(t * p.sway * 0.8 + p.phase) * dt * 1.1;
+    if (p.y < 1) { p.y = R(28, 38); p.x = R(-50, 50); p.z = R(-50, 50); }
+    pe.set(t * p.spin + p.phase, p.phase, t * p.spin * 0.7);
+    pq.setFromEuler(pe);
+    pp.set(p.x, p.y, p.z);
+    pm.compose(pp, pq, ps);
+    petals.setMatrixAt(i, pm);
+  }
+  petals.instanceMatrix.needsUpdate = true;
+
+  // water shimmer: ripple brightness across surface
+  if (waterMesh) {
+    const list = buckets.get('water').list;
+    for (let i = 0; i < list.length; i++) {
+      const v = list[i];
+      const shimmer = 0.85 + 0.15 * Math.sin(t * 2.2 + v.x * 0.7 + v.z * 0.5);
+      wcol.setHex(v.c).multiplyScalar(shimmer);
+      waterMesh.setColorAt(i, wcol);
+    }
+    waterMesh.instanceColor.needsUpdate = true;
+  }
+
+  resize();
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
